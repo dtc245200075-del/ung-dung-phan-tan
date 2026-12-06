@@ -1,9 +1,14 @@
+using Microsoft.AspNetCore.SignalR;
+
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSignalR();
+
 var app = builder.Build();
 
 // Dữ liệu lưu tạm trong bộ nhớ (List<T>), sẽ mất khi ứng dụng dừng.
 var files = new List<FileDto>();
 var jobs = new List<JobDto>();
+var jobsLock = new object();
 
 var validProcessingTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
@@ -43,7 +48,7 @@ app.MapPost("/files", (CreateFileRequest request) =>
 });
 
 // 2) POST /jobs - Tạo job xử lý cho một tệp
-app.MapPost("/jobs", (CreateJobRequest request) =>
+app.MapPost("/jobs", (CreateJobRequest request, IHubContext<JobHub> hubContext) =>
 {
     if (!files.Any(f => f.Id == request.FileId))
     {
@@ -72,7 +77,12 @@ app.MapPost("/jobs", (CreateJobRequest request) =>
         now,
         now);
 
-    jobs.Add(job);
+    lock (jobsLock)
+    {
+        jobs.Add(job);
+    }
+
+    _ = SimulateProcessingAsync(job.Id, jobs, jobsLock, hubContext);
 
     return Results.Created($"/jobs/{job.Id}", job);
 });
@@ -80,7 +90,12 @@ app.MapPost("/jobs", (CreateJobRequest request) =>
 // 3) GET /jobs/{jobId:guid} - Lấy thông tin chi tiết một job
 app.MapGet("/jobs/{jobId:guid}", (Guid jobId) =>
 {
-    var job = jobs.FirstOrDefault(j => j.Id == jobId);
+    JobDto? job;
+    lock (jobsLock)
+    {
+        job = jobs.FirstOrDefault(j => j.Id == jobId);
+    }
+
     if (job is null)
     {
         return Results.NotFound(new ApiError(
@@ -92,7 +107,16 @@ app.MapGet("/jobs/{jobId:guid}", (Guid jobId) =>
 });
 
 // 4) GET /jobs - Lấy toàn bộ danh sách job
-app.MapGet("/jobs", () => Results.Ok(jobs));
+app.MapGet("/jobs", () =>
+{
+    List<JobDto> snapshot;
+    lock (jobsLock)
+    {
+        snapshot = [.. jobs];
+    }
+
+    return Results.Ok(snapshot);
+});
 
 // 5) GET /files/{fileId:guid}/result - Lấy kết quả xử lý của tệp
 app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
@@ -104,10 +128,14 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
             "Không tìm thấy tệp với mã đã cung cấp."));
     }
 
-    var latestCompletedJob = jobs
-        .Where(j => j.FileId == fileId && j.Status == "Completed")
-        .OrderByDescending(j => j.UpdatedAt)
-        .FirstOrDefault();
+    JobDto? latestCompletedJob;
+    lock (jobsLock)
+    {
+        latestCompletedJob = jobs
+            .Where(j => j.FileId == fileId && j.Status == "Completed")
+            .OrderByDescending(j => j.UpdatedAt)
+            .FirstOrDefault();
+    }
 
     if (latestCompletedJob is null)
     {
@@ -122,7 +150,71 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
         latestCompletedJob.ResultPath ?? string.Empty));
 });
 
+app.MapHub<JobHub>("/hubs/jobs");
+
 app.Run();
+
+// Mô phỏng tạm tiến trình xử lý nền vì hệ thống chưa có Worker.
+// Khi có Worker thật (nhận job từ RabbitMQ), nguồn cập nhật trạng thái sẽ thay đổi,
+// nhưng hàm UpdateJobStatusAsync và kênh thông báo SignalR vẫn giữ nguyên.
+static async Task SimulateProcessingAsync(
+    Guid jobId,
+    List<JobDto> jobs,
+    object jobsLock,
+    IHubContext<JobHub> hubContext)
+{
+    await Task.Delay(TimeSpan.FromSeconds(1));
+    await UpdateJobStatusAsync(jobId, "Processing", jobs, jobsLock, hubContext);
+
+    await Task.Delay(TimeSpan.FromSeconds(2));
+    await UpdateJobStatusAsync(jobId, "Completed", jobs, jobsLock, hubContext, $"simulated/{jobId}");
+}
+
+static async Task UpdateJobStatusAsync(
+    Guid jobId,
+    string status,
+    List<JobDto> jobs,
+    object jobsLock,
+    IHubContext<JobHub> hubContext,
+    string? resultPath = null)
+{
+    JobStatusMessage? message = null;
+    lock (jobsLock)
+    {
+        var index = jobs.FindIndex(j => j.Id == jobId);
+        if (index < 0)
+        {
+            return;
+        }
+
+        var updatedAt = DateTimeOffset.UtcNow;
+        var current = jobs[index];
+        jobs[index] = current with
+        {
+            Status = status,
+            ResultPath = resultPath ?? current.ResultPath,
+            UpdatedAt = updatedAt
+        };
+
+        message = new JobStatusMessage(jobId, status, updatedAt);
+    }
+
+    await hubContext.Clients
+        .Group(JobGroups.ForJob(jobId))
+        .SendAsync("JobStatusChanged", message);
+}
+
+public class JobHub : Hub
+{
+    public Task WatchJob(string jobId)
+        => Groups.AddToGroupAsync(Context.ConnectionId, JobGroups.ForJob(jobId));
+}
+
+public static class JobGroups
+{
+    public static string ForJob(Guid jobId) => $"job:{jobId}";
+    public static string ForJob(string jobId) => $"job:{jobId}";
+}
 
 // DTO records
 public record CreateFileRequest(string FileName, string ContentType, long Size);
@@ -131,3 +223,4 @@ public record CreateJobRequest(Guid FileId, string ProcessingType);
 public record JobDto(Guid Id, Guid FileId, string ProcessingType, string Status, string? ResultPath, string? ErrorMessage, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 public record FileResultDto(Guid FileId, Guid JobId, string ResultPath);
 public record ApiError(string Code, string Message);
+public record JobStatusMessage(Guid JobId, string Status, DateTimeOffset UpdatedAt);
