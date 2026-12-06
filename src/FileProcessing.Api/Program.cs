@@ -9,6 +9,7 @@ var app = builder.Build();
 var files = new List<FileDto>();
 var jobs = new List<JobDto>();
 var jobsLock = new object();
+var graphqlExecutor = new JobGraphqlExecutor(jobs, files, jobsLock);
 
 var validProcessingTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
@@ -18,7 +19,12 @@ var validProcessingTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 };
 
 // GET / - Kiểm tra trạng thái hoạt động của dịch vụ
-app.MapGet("/", () => Results.Ok(new { service = "FileProcessing.Api", status = "running" }));
+app.MapGet("/", () => Results.Ok(new
+{
+    service = "FileProcessing.Api",
+    status = "running",
+    graphqlEndpoint = "/graphql"
+}));
 
 // 1) POST /files - Đăng ký một tệp cần xử lý (không upload nhị phân)
 app.MapPost("/files", (CreateFileRequest request) =>
@@ -42,7 +48,10 @@ app.MapPost("/files", (CreateFileRequest request) =>
         request.Size,
         DateTimeOffset.UtcNow);
 
-    files.Add(file);
+    lock (jobsLock)
+    {
+        files.Add(file);
+    }
 
     return Results.Created($"/files/{file.Id}", file);
 });
@@ -50,7 +59,13 @@ app.MapPost("/files", (CreateFileRequest request) =>
 // 2) POST /jobs - Tạo job xử lý cho một tệp
 app.MapPost("/jobs", (CreateJobRequest request, IHubContext<JobHub> hubContext) =>
 {
-    if (!files.Any(f => f.Id == request.FileId))
+    bool fileExists;
+    lock (jobsLock)
+    {
+        fileExists = files.Any(f => f.Id == request.FileId);
+    }
+
+    if (!fileExists)
     {
         return Results.NotFound(new ApiError(
             "FILE_NOT_FOUND",
@@ -121,20 +136,24 @@ app.MapGet("/jobs", () =>
 // 5) GET /files/{fileId:guid}/result - Lấy kết quả xử lý của tệp
 app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
 {
-    if (!files.Any(f => f.Id == fileId))
+    bool fileExists;
+    JobDto? latestCompletedJob;
+    lock (jobsLock)
+    {
+        fileExists = files.Any(f => f.Id == fileId);
+        latestCompletedJob = fileExists
+            ? jobs
+                .Where(j => j.FileId == fileId && j.Status == "Completed")
+                .OrderByDescending(j => j.UpdatedAt)
+                .FirstOrDefault()
+            : null;
+    }
+
+    if (!fileExists)
     {
         return Results.NotFound(new ApiError(
             "FILE_NOT_FOUND",
             "Không tìm thấy tệp với mã đã cung cấp."));
-    }
-
-    JobDto? latestCompletedJob;
-    lock (jobsLock)
-    {
-        latestCompletedJob = jobs
-            .Where(j => j.FileId == fileId && j.Status == "Completed")
-            .OrderByDescending(j => j.UpdatedAt)
-            .FirstOrDefault();
     }
 
     if (latestCompletedJob is null)
@@ -148,6 +167,13 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
         fileId,
         latestCompletedJob.Id,
         latestCompletedJob.ResultPath ?? string.Empty));
+});
+
+// 6) POST /graphql - Truy vấn đọc danh sách job theo các trường được chọn
+app.MapPost("/graphql", (GraphqlRequest request) =>
+{
+    var response = graphqlExecutor.Execute(request.Query);
+    return response.HasErrors ? Results.BadRequest(response) : Results.Ok(response);
 });
 
 app.MapHub<JobHub>("/hubs/jobs");
@@ -224,3 +250,4 @@ public record JobDto(Guid Id, Guid FileId, string ProcessingType, string Status,
 public record FileResultDto(Guid FileId, Guid JobId, string ResultPath);
 public record ApiError(string Code, string Message);
 public record JobStatusMessage(Guid JobId, string Status, DateTimeOffset UpdatedAt);
+public record GraphqlRequest(string Query);

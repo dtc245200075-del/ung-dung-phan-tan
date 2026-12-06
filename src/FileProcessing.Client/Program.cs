@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
 Console.InputEncoding = Encoding.UTF8;
@@ -93,6 +94,48 @@ try
 
     var finalJob = await getJobResponse.Content.ReadFromJsonAsync<JobDto>();
     Console.WriteLine($"   200 OK -> JobId: {finalJob!.Id}, Status cuoi: {finalJob.Status}, ResultPath: {finalJob.ResultPath}");
+
+    // f. Truy vấn đọc tổng hợp job qua GraphQL (chọn đúng trường cần dùng)
+    Console.WriteLine("\n6. Gửi các truy vấn GraphQL tới POST /graphql:");
+
+    await SendGraphqlQueryAsync(
+        httpClient,
+        "Truy van gon cho danh sach job",
+        """
+        query {
+          jobs {
+            id
+            status
+          }
+        }
+        """);
+
+    await SendGraphqlQueryAsync(
+        httpClient,
+        "Truy van cho bang theo doi job",
+        """
+        query {
+          jobs {
+            id
+            fileName
+            processingType
+            status
+            createdAt
+          }
+        }
+        """);
+
+    await SendGraphqlQueryAsync(
+        httpClient,
+        "Truy van loi co chu dich",
+        """
+        query {
+          jobs {
+            id
+            owner
+          }
+        }
+        """);
 }
 catch (HttpRequestException ex)
 {
@@ -101,6 +144,29 @@ catch (HttpRequestException ex)
 }
 
 Console.WriteLine("\n=== HOÀN TẤT CLIENT ===");
+
+static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
+{
+    Console.WriteLine($"\n--- {title} ---");
+    Console.WriteLine(query);
+
+    var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    var graphqlResponse = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+
+    if (!response.IsSuccessStatusCode || graphqlResponse?.Errors is { Length: > 0 })
+    {
+        var errorsText = graphqlResponse?.Errors is { Length: > 0 }
+            ? string.Join("; ", graphqlResponse.Errors)
+            : response.ReasonPhrase ?? "Loi khong xac dinh.";
+        Console.WriteLine($"Loi {(int)response.StatusCode}: {errorsText}");
+        return;
+    }
+
+    var formattedJson = JsonSerializer.Serialize(
+        graphqlResponse?.Data,
+        new JsonSerializerOptions { WriteIndented = true });
+    Console.WriteLine(formattedJson);
+}
 
 static async Task PrintApiErrorAsync(HttpResponseMessage response)
 {
@@ -123,3 +189,5 @@ record JobDto(Guid Id, Guid FileId, string ProcessingType, string Status, string
 record FileResultDto(Guid FileId, Guid JobId, string ResultPath);
 record ApiError(string Code, string Message);
 record JobStatusMessage(Guid JobId, string Status, DateTimeOffset UpdatedAt);
+record GraphqlRequest(string Query);
+record GraphqlResponse(JsonElement? Data, string[]? Errors);
