@@ -2,15 +2,22 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using FileProcessing.Rpc;
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR.Client;
 
 Console.InputEncoding = Encoding.UTF8;
 Console.OutputEncoding = Encoding.UTF8;
 
 var apiBaseUrl = (args.Length > 0 ? args[0] : "http://localhost:5000").TrimEnd('/');
-using var httpClient = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
+var grpcAddress = (args.Length > 1 ? args[1] : "http://localhost:5001").TrimEnd('/');
 
-Console.WriteLine($"=== BẮT ĐẦU CLIENT SIGNALR (API: {apiBaseUrl}) ===\n");
+using var httpClient = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
+using var grpcChannel = GrpcChannel.ForAddress(grpcAddress);
+var grpcClient = new JobStatusService.JobStatusServiceClient(grpcChannel);
+
+Console.WriteLine($"=== BẮT ĐẦU CLIENT (REST/SignalR/GraphQL: {apiBaseUrl} | gRPC: {grpcAddress}) ===\n");
 
 try
 {
@@ -74,8 +81,12 @@ try
     await connection.InvokeAsync("WatchJob", jobDto.Id.ToString());
     Console.WriteLine($"   Đã đăng ký theo dõi nhóm job:{jobDto.Id}");
 
-    // d. Chờ thông báo thời gian thực tối đa 10 giây
-    Console.WriteLine("\n4. Đang chờ thông báo trạng thái từ SignalR (tối đa 10 giây)...");
+    // d. Giả lập tạm Worker báo trạng thái qua gRPC
+    Console.WriteLine("\n4. Giả lập Worker báo trạng thái qua gRPC:");
+    await StandInWorkerReportAsync(grpcClient, jobDto.Id, CancellationToken.None);
+
+    // e. Chờ thông báo thời gian thực từ SignalR tối đa 10 giây
+    Console.WriteLine("\n5. Đang chờ thông báo trạng thái từ SignalR (tối đa 10 giây)...");
     var timeoutTask = Task.Delay(TimeSpan.FromSeconds(10));
     var finishedTask = await Task.WhenAny(completionSource.Task, timeoutTask);
     if (finishedTask == timeoutTask)
@@ -83,8 +94,8 @@ try
         Console.WriteLine("   Hết thời gian chờ thông báo SignalR (10 giây).");
     }
 
-    // e. Đọc lại trạng thái cuối bằng REST (cách lấy trạng thái nếu lỡ thông báo)
-    Console.WriteLine($"\n5. Gửi GET /jobs/{jobDto.Id} (đọc lại trạng thái cuối bằng REST):");
+    // f. Đọc lại trạng thái cuối bằng REST (cách lấy trạng thái nếu lỡ thông báo)
+    Console.WriteLine($"\n6. Gửi GET /jobs/{jobDto.Id} (đọc lại trạng thái cuối bằng REST):");
     var getJobResponse = await httpClient.GetAsync($"/jobs/{jobDto.Id}");
     if (!getJobResponse.IsSuccessStatusCode)
     {
@@ -95,8 +106,54 @@ try
     var finalJob = await getJobResponse.Content.ReadFromJsonAsync<JobDto>();
     Console.WriteLine($"   200 OK -> JobId: {finalJob!.Id}, Status cuoi: {finalJob.Status}, ResultPath: {finalJob.ResultPath}");
 
-    // f. Truy vấn đọc tổng hợp job qua GraphQL (chọn đúng trường cần dùng)
-    Console.WriteLine("\n6. Gửi các truy vấn GraphQL tới POST /graphql:");
+    // g. Quan sát các mã lỗi gRPC có chủ đích
+    Console.WriteLine("\n7. Quan sát các mã lỗi gRPC (RpcException):");
+
+    await ObserveGrpcErrorAsync(
+        "Job khong ton tai (ky vong: NotFound)",
+        () => grpcClient.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = Guid.NewGuid().ToString(),
+                Status = "Processing"
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5)).ResponseAsync);
+
+    await ObserveGrpcErrorAsync(
+        "Chuyen nguoc trang thai Completed -> Processing (ky vong: InvalidArgument)",
+        () => grpcClient.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = jobDto.Id.ToString(),
+                Status = "Processing"
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5)).ResponseAsync);
+
+    await ObserveGrpcErrorAsync(
+        "Deadline da het han (ky vong: DeadlineExceeded)",
+        () => grpcClient.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = jobDto.Id.ToString(),
+                Status = "Processing"
+            },
+            deadline: DateTime.UtcNow.AddMilliseconds(-1)).ResponseAsync);
+
+    using var cancelledCts = new CancellationTokenSource();
+    cancelledCts.Cancel();
+    await ObserveGrpcErrorAsync(
+        "Token da huy truoc khi goi (ky vong: Cancelled)",
+        () => grpcClient.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = jobDto.Id.ToString(),
+                Status = "Processing"
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: cancelledCts.Token).ResponseAsync);
+
+    // h. Truy vấn đọc tổng hợp job qua GraphQL (chọn đúng trường cần dùng)
+    Console.WriteLine("\n8. Gửi các truy vấn GraphQL tới POST /graphql:");
 
     await SendGraphqlQueryAsync(
         httpClient,
@@ -142,8 +199,64 @@ catch (HttpRequestException ex)
     Console.WriteLine($"Lỗi kết nối tới API ({apiBaseUrl}): {ex.Message}");
     Console.WriteLine("Vui lòng kiểm tra xem FileProcessing.Api đã được khởi chạy chưa.");
 }
+catch (RpcException ex)
+{
+    Console.WriteLine($"Lỗi gRPC ({grpcAddress}): {ex.StatusCode} - {ex.Status.Detail}");
+}
 
 Console.WriteLine("\n=== HOÀN TẤT CLIENT ===");
+
+// Giả lập tạm cho Worker; khi có Worker thật, mã gọi gRPC này sẽ chuyển sang project Worker.
+static async Task StandInWorkerReportAsync(
+    JobStatusService.JobStatusServiceClient client,
+    Guid jobId,
+    CancellationToken cancellationToken)
+{
+    try
+    {
+        var processingReply = await client.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = jobId.ToString(),
+                Status = "Processing"
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: cancellationToken);
+
+        Console.WriteLine($"   [gRPC Worker] Đã báo {processingReply.Status} lúc {processingReply.UpdatedAt}");
+
+        await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+
+        var completedReply = await client.UpdateJobStatusAsync(
+            new UpdateJobStatusRequest
+            {
+                JobId = jobId.ToString(),
+                Status = "Completed",
+                ResultPath = $"simulated/{jobId}"
+            },
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: cancellationToken);
+
+        Console.WriteLine($"   [gRPC Worker] Đã báo {completedReply.Status} lúc {completedReply.UpdatedAt}");
+    }
+    catch (RpcException ex)
+    {
+        Console.WriteLine($"   [gRPC Worker] Lỗi RpcException: {ex.StatusCode} - {ex.Status.Detail}");
+    }
+}
+
+static async Task ObserveGrpcErrorAsync(string label, Func<Task<UpdateJobStatusReply>> call)
+{
+    try
+    {
+        await call();
+        Console.WriteLine($"   - {label}: Không phát sinh lỗi.");
+    }
+    catch (RpcException ex)
+    {
+        Console.WriteLine($"   - {label} -> {ex.StatusCode}: {ex.Status.Detail}");
+    }
+}
 
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
 {
