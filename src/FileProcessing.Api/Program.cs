@@ -1,15 +1,26 @@
+using FileProcessing.Api.Services;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSignalR();
 
-var app = builder.Build();
+// Cổng 5000 (HTTP/1.1) và 5001 (HTTP/2) được ghi cứng chỉ để chạy cục bộ (không TLS).
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.ListenAnyIP(5000, listenOptions => listenOptions.Protocols = HttpProtocols.Http1);
+    options.ListenAnyIP(5001, listenOptions => listenOptions.Protocols = HttpProtocols.Http2);
+});
 
 // Dữ liệu lưu tạm trong bộ nhớ (List<T>), sẽ mất khi ứng dụng dừng.
+var jobStore = new JobStore();
 var files = new List<FileDto>();
-var jobs = new List<JobDto>();
-var jobsLock = new object();
-var graphqlExecutor = new JobGraphqlExecutor(jobs, files, jobsLock);
+var graphqlExecutor = new JobGraphqlExecutor(jobStore.Jobs, files, jobStore.SyncLock);
+
+builder.Services.AddSingleton(jobStore);
+builder.Services.AddSignalR();
+builder.Services.AddGrpc();
+
+var app = builder.Build();
 
 var validProcessingTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
@@ -23,7 +34,8 @@ app.MapGet("/", () => Results.Ok(new
 {
     service = "FileProcessing.Api",
     status = "running",
-    graphqlEndpoint = "/graphql"
+    graphqlEndpoint = "/graphql",
+    grpcEndpoint = "http://localhost:5001"
 }));
 
 // 1) POST /files - Đăng ký một tệp cần xử lý (không upload nhị phân)
@@ -48,7 +60,7 @@ app.MapPost("/files", (CreateFileRequest request) =>
         request.Size,
         DateTimeOffset.UtcNow);
 
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
         files.Add(file);
     }
@@ -57,10 +69,10 @@ app.MapPost("/files", (CreateFileRequest request) =>
 });
 
 // 2) POST /jobs - Tạo job xử lý cho một tệp
-app.MapPost("/jobs", (CreateJobRequest request, IHubContext<JobHub> hubContext) =>
+app.MapPost("/jobs", (CreateJobRequest request) =>
 {
     bool fileExists;
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
         fileExists = files.Any(f => f.Id == request.FileId);
     }
@@ -92,12 +104,10 @@ app.MapPost("/jobs", (CreateJobRequest request, IHubContext<JobHub> hubContext) 
         now,
         now);
 
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
-        jobs.Add(job);
+        jobStore.Jobs.Add(job);
     }
-
-    _ = SimulateProcessingAsync(job.Id, jobs, jobsLock, hubContext);
 
     return Results.Created($"/jobs/{job.Id}", job);
 });
@@ -106,9 +116,9 @@ app.MapPost("/jobs", (CreateJobRequest request, IHubContext<JobHub> hubContext) 
 app.MapGet("/jobs/{jobId:guid}", (Guid jobId) =>
 {
     JobDto? job;
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
-        job = jobs.FirstOrDefault(j => j.Id == jobId);
+        job = jobStore.Jobs.FirstOrDefault(j => j.Id == jobId);
     }
 
     if (job is null)
@@ -125,9 +135,9 @@ app.MapGet("/jobs/{jobId:guid}", (Guid jobId) =>
 app.MapGet("/jobs", () =>
 {
     List<JobDto> snapshot;
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
-        snapshot = [.. jobs];
+        snapshot = [.. jobStore.Jobs];
     }
 
     return Results.Ok(snapshot);
@@ -138,11 +148,11 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
 {
     bool fileExists;
     JobDto? latestCompletedJob;
-    lock (jobsLock)
+    lock (jobStore.SyncLock)
     {
         fileExists = files.Any(f => f.Id == fileId);
         latestCompletedJob = fileExists
-            ? jobs
+            ? jobStore.Jobs
                 .Where(j => j.FileId == fileId && j.Status == "Completed")
                 .OrderByDescending(j => j.UpdatedAt)
                 .FirstOrDefault()
@@ -177,57 +187,70 @@ app.MapPost("/graphql", (GraphqlRequest request) =>
 });
 
 app.MapHub<JobHub>("/hubs/jobs");
+app.MapGrpcService<JobStatusGrpcService>();
 
 app.Run();
 
-// Mô phỏng tạm tiến trình xử lý nền vì hệ thống chưa có Worker.
-// Khi có Worker thật (nhận job từ RabbitMQ), nguồn cập nhật trạng thái sẽ thay đổi,
-// nhưng hàm UpdateJobStatusAsync và kênh thông báo SignalR vẫn giữ nguyên.
-static async Task SimulateProcessingAsync(
-    Guid jobId,
-    List<JobDto> jobs,
-    object jobsLock,
-    IHubContext<JobHub> hubContext)
+public sealed class JobStore
 {
-    await Task.Delay(TimeSpan.FromSeconds(1));
-    await UpdateJobStatusAsync(jobId, "Processing", jobs, jobsLock, hubContext);
-
-    await Task.Delay(TimeSpan.FromSeconds(2));
-    await UpdateJobStatusAsync(jobId, "Completed", jobs, jobsLock, hubContext, $"simulated/{jobId}");
+    public List<JobDto> Jobs { get; } = [];
+    public object SyncLock { get; } = new();
 }
 
-static async Task UpdateJobStatusAsync(
-    Guid jobId,
-    string status,
-    List<JobDto> jobs,
-    object jobsLock,
-    IHubContext<JobHub> hubContext,
-    string? resultPath = null)
+public static class JobStatusUpdater
 {
-    JobStatusMessage? message = null;
-    lock (jobsLock)
+    public static async Task<(bool Found, bool InvalidTransition, string? CurrentStatus, JobDto? UpdatedJob)> UpdateJobStatusAsync(
+        JobStore jobStore,
+        IHubContext<JobHub> hubContext,
+        Guid jobId,
+        string status,
+        string? resultPath,
+        string? errorMessage)
     {
-        var index = jobs.FindIndex(j => j.Id == jobId);
-        if (index < 0)
+        JobDto? updatedJob = null;
+        JobStatusMessage? message = null;
+
+        lock (jobStore.SyncLock)
         {
-            return;
+            var index = jobStore.Jobs.FindIndex(j => j.Id == jobId);
+            if (index < 0)
+            {
+                return (false, false, null, null);
+            }
+
+            var current = jobStore.Jobs[index];
+            var isValidTransition = (current.Status, status) switch
+            {
+                ("Pending", "Processing") => true,
+                ("Processing", "Completed") => true,
+                ("Processing", "Failed") => true,
+                _ => false
+            };
+
+            if (!isValidTransition)
+            {
+                return (true, true, current.Status, null);
+            }
+
+            var updatedAt = DateTimeOffset.UtcNow;
+            updatedJob = current with
+            {
+                Status = status,
+                ResultPath = status == "Completed" ? resultPath : current.ResultPath,
+                ErrorMessage = status == "Failed" ? errorMessage : current.ErrorMessage,
+                UpdatedAt = updatedAt
+            };
+
+            jobStore.Jobs[index] = updatedJob;
+            message = new JobStatusMessage(jobId, status, updatedAt);
         }
 
-        var updatedAt = DateTimeOffset.UtcNow;
-        var current = jobs[index];
-        jobs[index] = current with
-        {
-            Status = status,
-            ResultPath = resultPath ?? current.ResultPath,
-            UpdatedAt = updatedAt
-        };
+        await hubContext.Clients
+            .Group(JobGroups.ForJob(jobId))
+            .SendAsync("JobStatusChanged", message);
 
-        message = new JobStatusMessage(jobId, status, updatedAt);
+        return (true, false, null, updatedJob);
     }
-
-    await hubContext.Clients
-        .Group(JobGroups.ForJob(jobId))
-        .SendAsync("JobStatusChanged", message);
 }
 
 public class JobHub : Hub
