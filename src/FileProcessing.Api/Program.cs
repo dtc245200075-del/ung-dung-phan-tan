@@ -1,6 +1,8 @@
+using FileProcessing.Api.Data;
 using FileProcessing.Api.Services;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -11,16 +13,22 @@ builder.WebHost.ConfigureKestrel(options =>
     options.ListenAnyIP(5001, listenOptions => listenOptions.Protocols = HttpProtocols.Http2);
 });
 
-// Dữ liệu lưu tạm trong bộ nhớ (List<T>), sẽ mất khi ứng dụng dừng.
-var jobStore = new JobStore();
-var files = new List<FileDto>();
-var graphqlExecutor = new JobGraphqlExecutor(jobStore.Jobs, files, jobStore.SyncLock);
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? throw new InvalidOperationException("Connection string 'DefaultConnection' not found.");
 
-builder.Services.AddSingleton(jobStore);
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseSqlite(connectionString));
+builder.Services.AddScoped<JobGraphqlExecutor>();
 builder.Services.AddSignalR();
 builder.Services.AddGrpc();
 
 var app = builder.Build();
+
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    db.Database.EnsureCreated();
+}
 
 var validProcessingTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 {
@@ -39,7 +47,7 @@ app.MapGet("/", () => Results.Ok(new
 }));
 
 // 1) POST /files - Đăng ký một tệp cần xử lý (không upload nhị phân)
-app.MapPost("/files", (CreateFileRequest request) =>
+app.MapPost("/files", async (CreateFileRequest request, AppDbContext db) =>
 {
     var fileName = request.FileName?.Trim() ?? string.Empty;
     var contentType = string.IsNullOrWhiteSpace(request.ContentType)
@@ -53,30 +61,32 @@ app.MapPost("/files", (CreateFileRequest request) =>
             "Tên tệp không được rỗng và kích thước phải lớn hơn 0."));
     }
 
-    var file = new FileDto(
-        Guid.NewGuid(),
-        fileName,
-        contentType,
-        request.Size,
-        DateTimeOffset.UtcNow);
-
-    lock (jobStore.SyncLock)
+    var entity = new FileRecord
     {
-        files.Add(file);
-    }
+        Id = Guid.NewGuid(),
+        FileName = fileName,
+        ContentType = contentType,
+        Size = request.Size,
+        UploadedAt = DateTimeOffset.UtcNow
+    };
 
-    return Results.Created($"/files/{file.Id}", file);
+    db.Files.Add(entity);
+    await db.SaveChangesAsync();
+
+    var dto = new FileDto(
+        entity.Id,
+        entity.FileName,
+        entity.ContentType,
+        entity.Size,
+        entity.UploadedAt);
+
+    return Results.Created($"/files/{dto.Id}", dto);
 });
 
 // 2) POST /jobs - Tạo job xử lý cho một tệp
-app.MapPost("/jobs", (CreateJobRequest request) =>
+app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db) =>
 {
-    bool fileExists;
-    lock (jobStore.SyncLock)
-    {
-        fileExists = files.Any(f => f.Id == request.FileId);
-    }
-
+    var fileExists = await db.Files.AnyAsync(f => f.Id == request.FileId);
     if (!fileExists)
     {
         return Results.NotFound(new ApiError(
@@ -94,70 +104,58 @@ app.MapPost("/jobs", (CreateJobRequest request) =>
     }
 
     var now = DateTimeOffset.UtcNow;
-    var job = new JobDto(
-        Guid.NewGuid(),
-        request.FileId,
-        matchedType,
-        "Pending",
-        null,
-        null,
-        now,
-        now);
-
-    lock (jobStore.SyncLock)
+    var entity = new ProcessingJob
     {
-        jobStore.Jobs.Add(job);
-    }
+        Id = Guid.NewGuid(),
+        FileId = request.FileId,
+        ProcessingType = matchedType,
+        Status = "Pending",
+        ResultPath = null,
+        ErrorMessage = null,
+        CreatedAt = now,
+        UpdatedAt = now
+    };
 
-    return Results.Created($"/jobs/{job.Id}", job);
+    db.Jobs.Add(entity);
+    await db.SaveChangesAsync();
+
+    var dto = ToJobDto(entity);
+    return Results.Created($"/jobs/{dto.Id}", dto);
 });
 
 // 3) GET /jobs/{jobId:guid} - Lấy thông tin chi tiết một job
-app.MapGet("/jobs/{jobId:guid}", (Guid jobId) =>
+app.MapGet("/jobs/{jobId:guid}", async (Guid jobId, AppDbContext db) =>
 {
-    JobDto? job;
-    lock (jobStore.SyncLock)
-    {
-        job = jobStore.Jobs.FirstOrDefault(j => j.Id == jobId);
-    }
+    var entity = await db.Jobs
+        .AsNoTracking()
+        .FirstOrDefaultAsync(j => j.Id == jobId);
 
-    if (job is null)
+    if (entity is null)
     {
         return Results.NotFound(new ApiError(
             "JOB_NOT_FOUND",
             "Không tìm thấy job với mã đã cung cấp."));
     }
 
-    return Results.Ok(job);
+    return Results.Ok(ToJobDto(entity));
 });
 
 // 4) GET /jobs - Lấy toàn bộ danh sách job
-app.MapGet("/jobs", () =>
+app.MapGet("/jobs", async (AppDbContext db) =>
 {
-    List<JobDto> snapshot;
-    lock (jobStore.SyncLock)
-    {
-        snapshot = [.. jobStore.Jobs];
-    }
+    var entities = await db.Jobs
+        .AsNoTracking()
+        .ToListAsync();
 
-    return Results.Ok(snapshot);
+    return Results.Ok(entities.Select(ToJobDto).ToList());
 });
 
 // 5) GET /files/{fileId:guid}/result - Lấy kết quả xử lý của tệp
-app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
+app.MapGet("/files/{fileId:guid}/result", async (Guid fileId, AppDbContext db) =>
 {
-    bool fileExists;
-    JobDto? latestCompletedJob;
-    lock (jobStore.SyncLock)
-    {
-        fileExists = files.Any(f => f.Id == fileId);
-        latestCompletedJob = fileExists
-            ? jobStore.Jobs
-                .Where(j => j.FileId == fileId && j.Status == "Completed")
-                .OrderByDescending(j => j.UpdatedAt)
-                .FirstOrDefault()
-            : null;
-    }
+    var fileExists = await db.Files
+        .AsNoTracking()
+        .AnyAsync(f => f.Id == fileId);
 
     if (!fileExists)
     {
@@ -165,6 +163,15 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
             "FILE_NOT_FOUND",
             "Không tìm thấy tệp với mã đã cung cấp."));
     }
+
+    var completedJobs = await db.Jobs
+        .AsNoTracking()
+        .Where(j => j.FileId == fileId && j.Status == "Completed")
+        .ToListAsync();
+
+    var latestCompletedJob = completedJobs
+        .OrderByDescending(j => j.UpdatedAt)
+        .FirstOrDefault();
 
     if (latestCompletedJob is null)
     {
@@ -180,9 +187,12 @@ app.MapGet("/files/{fileId:guid}/result", (Guid fileId) =>
 });
 
 // 6) POST /graphql - Truy vấn đọc danh sách job theo các trường được chọn
-app.MapPost("/graphql", (GraphqlRequest request) =>
+app.MapPost("/graphql", async (
+    GraphqlRequest request,
+    JobGraphqlExecutor executor,
+    CancellationToken cancellationToken) =>
 {
-    var response = graphqlExecutor.Execute(request.Query);
+    var response = await executor.ExecuteAsync(request.Query, cancellationToken);
     return response.HasErrors ? Results.BadRequest(response) : Results.Ok(response);
 });
 
@@ -191,65 +201,75 @@ app.MapGrpcService<JobStatusGrpcService>();
 
 app.Run();
 
-public sealed class JobStore
-{
-    public List<JobDto> Jobs { get; } = [];
-    public object SyncLock { get; } = new();
-}
+static JobDto ToJobDto(ProcessingJob job) =>
+    new(
+        job.Id,
+        job.FileId,
+        job.ProcessingType,
+        job.Status,
+        job.ResultPath,
+        job.ErrorMessage,
+        job.CreatedAt,
+        job.UpdatedAt);
 
 public static class JobStatusUpdater
 {
     public static async Task<(bool Found, bool InvalidTransition, string? CurrentStatus, JobDto? UpdatedJob)> UpdateJobStatusAsync(
-        JobStore jobStore,
+        AppDbContext db,
         IHubContext<JobHub> hubContext,
         Guid jobId,
         string status,
         string? resultPath,
         string? errorMessage)
     {
-        JobDto? updatedJob = null;
-        JobStatusMessage? message = null;
-
-        lock (jobStore.SyncLock)
+        var job = await db.Jobs.FirstOrDefaultAsync(j => j.Id == jobId);
+        if (job is null)
         {
-            var index = jobStore.Jobs.FindIndex(j => j.Id == jobId);
-            if (index < 0)
-            {
-                return (false, false, null, null);
-            }
-
-            var current = jobStore.Jobs[index];
-            var isValidTransition = (current.Status, status) switch
-            {
-                ("Pending", "Processing") => true,
-                ("Processing", "Completed") => true,
-                ("Processing", "Failed") => true,
-                _ => false
-            };
-
-            if (!isValidTransition)
-            {
-                return (true, true, current.Status, null);
-            }
-
-            var updatedAt = DateTimeOffset.UtcNow;
-            updatedJob = current with
-            {
-                Status = status,
-                ResultPath = status == "Completed" ? resultPath : current.ResultPath,
-                ErrorMessage = status == "Failed" ? errorMessage : current.ErrorMessage,
-                UpdatedAt = updatedAt
-            };
-
-            jobStore.Jobs[index] = updatedJob;
-            message = new JobStatusMessage(jobId, status, updatedAt);
+            return (false, false, null, null);
         }
+
+        var isValidTransition = (job.Status, status) switch
+        {
+            ("Pending", "Processing") => true,
+            ("Processing", "Completed") => true,
+            ("Processing", "Failed") => true,
+            _ => false
+        };
+
+        if (!isValidTransition)
+        {
+            return (true, true, job.Status, null);
+        }
+
+        var updatedAt = DateTimeOffset.UtcNow;
+        job.Status = status;
+        if (status == "Completed")
+        {
+            job.ResultPath = resultPath;
+        }
+        else if (status == "Failed")
+        {
+            job.ErrorMessage = errorMessage;
+        }
+        job.UpdatedAt = updatedAt;
+
+        await db.SaveChangesAsync();
 
         await hubContext.Clients
             .Group(JobGroups.ForJob(jobId))
-            .SendAsync("JobStatusChanged", message);
+            .SendAsync("JobStatusChanged", new JobStatusMessage(jobId, status, updatedAt));
 
-        return (true, false, null, updatedJob);
+        var updatedDto = new JobDto(
+            job.Id,
+            job.FileId,
+            job.ProcessingType,
+            job.Status,
+            job.ResultPath,
+            job.ErrorMessage,
+            job.CreatedAt,
+            job.UpdatedAt);
+
+        return (true, false, null, updatedDto);
     }
 }
 
