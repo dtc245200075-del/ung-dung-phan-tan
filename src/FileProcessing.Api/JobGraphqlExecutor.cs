@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using FileProcessing.Api.Data;
+using Microsoft.EntityFrameworkCore;
 
 // Bộ thực thi GraphQL tối giản dùng biểu thức chính quy, chỉ hỗ trợ truy vấn đọc danh sách job.
 // Không dùng cho môi trường sản xuất; một thư viện GraphQL thật (lược đồ có kiểu, bộ phân giải,
@@ -24,18 +26,16 @@ public sealed class JobGraphqlExecutor
         @"^query\s*\{\s*jobs\s*\{\s*([^}]+?)\s*\}\s*\}$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private readonly List<JobDto> _jobs;
-    private readonly List<FileDto> _files;
-    private readonly object _syncLock;
+    private readonly AppDbContext _db;
 
-    public JobGraphqlExecutor(List<JobDto> jobs, List<FileDto> files, object syncLock)
+    public JobGraphqlExecutor(AppDbContext db)
     {
-        _jobs = jobs;
-        _files = files;
-        _syncLock = syncLock;
+        _db = db;
     }
 
-    public GraphqlResponse Execute(string? query)
+    public async Task<GraphqlResponse> ExecuteAsync(
+        string? query,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(query))
         {
@@ -68,15 +68,14 @@ public sealed class JobGraphqlExecutor
             return GraphqlResponse.FromError($"Truong khong ho tro: {string.Join(", ", unsupportedFields)}.");
         }
 
-        List<JobDto> jobsSnapshot;
-        List<FileDto> filesSnapshot;
-        lock (_syncLock)
-        {
-            jobsSnapshot = [.. _jobs];
-            filesSnapshot = [.. _files];
-        }
+        var jobsSnapshot = await _db.Jobs
+            .AsNoTracking()
+            .ToListAsync(cancellationToken);
 
-        var fileNameById = filesSnapshot.ToDictionary(f => f.Id, f => f.FileName);
+        var fileNameById = await _db.Files
+            .AsNoTracking()
+            .ToDictionaryAsync(f => f.Id, f => f.FileName, cancellationToken);
+
         var projectedJobs = new List<Dictionary<string, object?>>(jobsSnapshot.Count);
 
         foreach (var job in jobsSnapshot)

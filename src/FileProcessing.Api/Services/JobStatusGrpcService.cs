@@ -1,3 +1,4 @@
+using FileProcessing.Api.Data;
 using FileProcessing.Rpc;
 using Grpc.Core;
 using Microsoft.AspNetCore.SignalR;
@@ -6,12 +7,12 @@ namespace FileProcessing.Api.Services;
 
 public sealed class JobStatusGrpcService : JobStatusService.JobStatusServiceBase
 {
-    private readonly JobStore _jobStore;
+    private readonly AppDbContext _db;
     private readonly IHubContext<JobHub> _hubContext;
 
-    public JobStatusGrpcService(JobStore jobStore, IHubContext<JobHub> hubContext)
+    public JobStatusGrpcService(AppDbContext db, IHubContext<JobHub> hubContext)
     {
-        _jobStore = jobStore;
+        _db = db;
         _hubContext = hubContext;
     }
 
@@ -54,7 +55,7 @@ public sealed class JobStatusGrpcService : JobStatusService.JobStatusServiceBase
         {
             var (found, invalidTransition, currentStatus, updatedJob) =
                 await JobStatusUpdater.UpdateJobStatusAsync(
-                    _jobStore,
+                    _db,
                     _hubContext,
                     jobId,
                     status,
