@@ -6,11 +6,13 @@ using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Cổng 5000 (HTTP/1.1) và 5001 (HTTP/2) được ghi cứng chỉ để chạy cục bộ (không TLS).
+var http1Port = builder.Configuration.GetValue<int?>("Ports:Http1") ?? 5000;
+var http2Port = builder.Configuration.GetValue<int?>("Ports:Http2") ?? 5001;
+
 builder.WebHost.ConfigureKestrel(options =>
 {
-    options.ListenAnyIP(5000, listenOptions => listenOptions.Protocols = HttpProtocols.Http1);
-    options.ListenAnyIP(5001, listenOptions => listenOptions.Protocols = HttpProtocols.Http2);
+    options.ListenAnyIP(http1Port, listenOptions => listenOptions.Protocols = HttpProtocols.Http1);
+    options.ListenAnyIP(http2Port, listenOptions => listenOptions.Protocols = HttpProtocols.Http2);
 });
 
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
@@ -43,11 +45,11 @@ app.MapGet("/", () => Results.Ok(new
     service = "FileProcessing.Api",
     status = "running",
     graphqlEndpoint = "/graphql",
-    grpcEndpoint = "http://localhost:5001"
+    grpcEndpoint = $"http://localhost:{http2Port}"
 }));
 
 // 1) POST /files - Đăng ký một tệp cần xử lý (không upload nhị phân)
-app.MapPost("/files", async (CreateFileRequest request, AppDbContext db) =>
+app.MapPost("/files", async (CreateFileRequest request, AppDbContext db, ILogger<Program> logger) =>
 {
     var fileName = request.FileName?.Trim() ?? string.Empty;
     var contentType = string.IsNullOrWhiteSpace(request.ContentType)
@@ -56,6 +58,10 @@ app.MapPost("/files", async (CreateFileRequest request, AppDbContext db) =>
 
     if (string.IsNullOrWhiteSpace(fileName) || request.Size <= 0)
     {
+        logger.LogWarning(
+            "Rejected invalid file registration: FileName={FileName}, Size={Size}",
+            fileName,
+            request.Size);
         return Results.BadRequest(new ApiError(
             "INVALID_FILE",
             "Tên tệp không được rỗng và kích thước phải lớn hơn 0."));
@@ -73,6 +79,13 @@ app.MapPost("/files", async (CreateFileRequest request, AppDbContext db) =>
     db.Files.Add(entity);
     await db.SaveChangesAsync();
 
+    logger.LogInformation(
+        "Registered file {FileId} ({FileName}, {ContentType}, {Size} bytes)",
+        entity.Id,
+        entity.FileName,
+        entity.ContentType,
+        entity.Size);
+
     var dto = new FileDto(
         entity.Id,
         entity.FileName,
@@ -84,11 +97,12 @@ app.MapPost("/files", async (CreateFileRequest request, AppDbContext db) =>
 });
 
 // 2) POST /jobs - Tạo job xử lý cho một tệp
-app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db) =>
+app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db, ILogger<Program> logger) =>
 {
     var fileExists = await db.Files.AnyAsync(f => f.Id == request.FileId);
     if (!fileExists)
     {
+        logger.LogWarning("Cannot create job because FileId {FileId} was not found", request.FileId);
         return Results.NotFound(new ApiError(
             "FILE_NOT_FOUND",
             "Không tìm thấy tệp với mã đã cung cấp."));
@@ -98,6 +112,10 @@ app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db) =>
     var matchedType = validProcessingTypes.FirstOrDefault(t => t.Equals(processingType, StringComparison.OrdinalIgnoreCase));
     if (matchedType is null)
     {
+        logger.LogWarning(
+            "Rejected invalid ProcessingType {ProcessingType} for FileId {FileId}",
+            processingType,
+            request.FileId);
         return Results.BadRequest(new ApiError(
             "INVALID_PROCESSING_TYPE",
             "Loại xử lý không hợp lệ. Chỉ chấp nhận: Convert, Thumbnail, Compress."));
@@ -118,6 +136,13 @@ app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db) =>
 
     db.Jobs.Add(entity);
     await db.SaveChangesAsync();
+
+    logger.LogInformation(
+        "Created job {JobId} for FileId {FileId} (ProcessingType={ProcessingType}, Status={Status})",
+        entity.Id,
+        entity.FileId,
+        entity.ProcessingType,
+        entity.Status);
 
     var dto = ToJobDto(entity);
     return Results.Created($"/jobs/{dto.Id}", dto);
@@ -151,7 +176,7 @@ app.MapGet("/jobs", async (AppDbContext db) =>
 });
 
 // 5) GET /files/{fileId:guid}/result - Lấy kết quả xử lý của tệp
-app.MapGet("/files/{fileId:guid}/result", async (Guid fileId, AppDbContext db) =>
+app.MapGet("/files/{fileId:guid}/result", async (Guid fileId, AppDbContext db, ILogger<Program> logger) =>
 {
     var fileExists = await db.Files
         .AsNoTracking()
@@ -159,6 +184,7 @@ app.MapGet("/files/{fileId:guid}/result", async (Guid fileId, AppDbContext db) =
 
     if (!fileExists)
     {
+        logger.LogWarning("Result lookup failed because FileId {FileId} was not found", fileId);
         return Results.NotFound(new ApiError(
             "FILE_NOT_FOUND",
             "Không tìm thấy tệp với mã đã cung cấp."));
@@ -175,10 +201,17 @@ app.MapGet("/files/{fileId:guid}/result", async (Guid fileId, AppDbContext db) =
 
     if (latestCompletedJob is null)
     {
+        logger.LogInformation("Result not ready yet for FileId {FileId}", fileId);
         return Results.NotFound(new ApiError(
             "RESULT_NOT_READY",
             "Kết quả xử lý chưa sẵn sàng hoặc chưa có job nào hoàn thành cho tệp này."));
     }
+
+    logger.LogInformation(
+        "Returned result for FileId {FileId} from JobId {JobId} (ResultPath={ResultPath})",
+        fileId,
+        latestCompletedJob.Id,
+        latestCompletedJob.ResultPath);
 
     return Results.Ok(new FileResultDto(
         fileId,
@@ -217,6 +250,7 @@ public static class JobStatusUpdater
     public static async Task<(bool Found, bool InvalidTransition, string? CurrentStatus, JobDto? UpdatedJob)> UpdateJobStatusAsync(
         AppDbContext db,
         IHubContext<JobHub> hubContext,
+        ILogger logger,
         Guid jobId,
         string status,
         string? resultPath,
@@ -225,10 +259,12 @@ public static class JobStatusUpdater
         var job = await db.Jobs.FirstOrDefaultAsync(j => j.Id == jobId);
         if (job is null)
         {
+            logger.LogWarning("Job {JobId} not found when attempting status update to {Status}", jobId, status);
             return (false, false, null, null);
         }
 
-        var isValidTransition = (job.Status, status) switch
+        var previousStatus = job.Status;
+        var isValidTransition = (previousStatus, status) switch
         {
             ("Pending", "Processing") => true,
             ("Processing", "Completed") => true,
@@ -238,7 +274,13 @@ public static class JobStatusUpdater
 
         if (!isValidTransition)
         {
-            return (true, true, job.Status, null);
+            logger.LogWarning(
+                "Rejected invalid transition for Job {JobId} (FileId {FileId}): {PreviousStatus} -> {Status}",
+                job.Id,
+                job.FileId,
+                previousStatus,
+                status);
+            return (true, true, previousStatus, null);
         }
 
         var updatedAt = DateTimeOffset.UtcNow;
@@ -255,9 +297,22 @@ public static class JobStatusUpdater
 
         await db.SaveChangesAsync();
 
+        logger.LogInformation(
+            "Job {JobId} (FileId {FileId}) status changed: {PreviousStatus} -> {Status}",
+            job.Id,
+            job.FileId,
+            previousStatus,
+            status);
+
         await hubContext.Clients
             .Group(JobGroups.ForJob(jobId))
             .SendAsync("JobStatusChanged", new JobStatusMessage(jobId, status, updatedAt));
+
+        logger.LogInformation(
+            "Pushed SignalR JobStatusChanged for Job {JobId} (FileId {FileId}, Status={Status})",
+            job.Id,
+            job.FileId,
+            status);
 
         var updatedDto = new JobDto(
             job.Id,
