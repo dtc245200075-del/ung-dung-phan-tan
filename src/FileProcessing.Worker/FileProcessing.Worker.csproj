@@ -21,4 +21,8 @@
   <ItemGroup>
     <Protobuf Include="..\FileProcessing.Api\Protos\jobstatus.proto" GrpcServices="Client" Link="Protos\jobstatus.proto" />
   </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileProcessing.Contracts\FileProcessing.Contracts.csproj" />
+  </ItemGroup>
 </Project>

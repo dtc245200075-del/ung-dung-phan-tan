@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using FileProcessing.Contracts;
 using FileProcessing.Rpc;
 using Grpc.Core;
 using Grpc.Net.Client;
@@ -17,14 +18,8 @@ public sealed class RabbitMqOptions
     public int Port { get; set; } = 5672;
     public string UserName { get; set; } = "guest";
     public string Password { get; set; } = "guest";
-    public string QueueName { get; set; } = "file.processing.jobs";
+    public string QueueName { get; set; } = MessagingNames.JobsQueue;
 }
-
-public sealed record JobQueueMessage(
-    Guid JobId,
-    Guid FileId,
-    string FileName,
-    string ProcessingType);
 
 public sealed class Worker : BackgroundService
 {
@@ -50,7 +45,9 @@ public sealed class Worker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var apiGrpcUrl = _configuration["ApiGrpcUrl"] ?? "http://localhost:5001";
+        var apiGrpcUrl = _configuration["ApiGrpcUrl"]
+            ?? _configuration["Api:GrpcAddress"]
+            ?? "http://localhost:5001";
 
         _logger.LogInformation(
             "FileProcessing.Worker starting. InputPath={InputPath}, OutputPath={OutputPath}, RabbitMq={HostName}:{Port}, Queue={QueueName}, ApiGrpcUrl={ApiGrpcUrl}",
@@ -58,7 +55,7 @@ public sealed class Worker : BackgroundService
             _storageOptions.OutputPath,
             _rabbitOptions.HostName,
             _rabbitOptions.Port,
-            _rabbitOptions.QueueName,
+            MessagingNames.JobsQueue,
             apiGrpcUrl);
 
         _fileProcessor.EnsureStorageDirectories();
@@ -107,14 +104,16 @@ public sealed class Worker : BackgroundService
             HostName = _rabbitOptions.HostName,
             Port = _rabbitOptions.Port,
             UserName = _rabbitOptions.UserName,
-            Password = _rabbitOptions.Password
+            Password = _rabbitOptions.Password,
+            AutomaticRecoveryEnabled = true,
+            NetworkRecoveryInterval = TimeSpan.FromSeconds(10)
         };
 
         await using var connection = await factory.CreateConnectionAsync(stoppingToken);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
         await channel.QueueDeclareAsync(
-            queue: _rabbitOptions.QueueName,
+            queue: MessagingNames.JobsQueue,
             durable: true,
             exclusive: false,
             autoDelete: false,
@@ -140,14 +139,14 @@ public sealed class Worker : BackgroundService
             await HandleMessageAsync(channel, grpcClient, eventArgs, stoppingToken);
 
         await channel.BasicConsumeAsync(
-            queue: _rabbitOptions.QueueName,
+            queue: MessagingNames.JobsQueue,
             autoAck: false,
             consumer: consumer,
             cancellationToken: stoppingToken);
 
         _logger.LogInformation(
             "Connected to RabbitMQ queue {QueueName}. Waiting for job messages...",
-            _rabbitOptions.QueueName);
+            MessagingNames.JobsQueue);
 
         using var stopRegistration = stoppingToken.Register(() => disconnectedTcs.TrySetCanceled(stoppingToken));
         await disconnectedTcs.Task;
@@ -160,10 +159,10 @@ public sealed class Worker : BackgroundService
         CancellationToken stoppingToken)
     {
         var payload = Encoding.UTF8.GetString(eventArgs.Body.ToArray());
-        JobQueueMessage? message;
+        ProcessFileJobMessage? message;
         try
         {
-            message = JsonSerializer.Deserialize<JobQueueMessage>(payload);
+            message = JsonSerializer.Deserialize<ProcessFileJobMessage>(payload);
         }
         catch (JsonException ex)
         {
@@ -180,11 +179,11 @@ public sealed class Worker : BackgroundService
         }
 
         _logger.LogInformation(
-            "Received job {JobId} (FileId {FileId}, FileName={FileName}, ProcessingType={ProcessingType}) from RabbitMQ",
+            "Received job {JobId} (FileId {FileId}, ProcessingType={ProcessingType}, CreatedAt={CreatedAt}) from RabbitMQ",
             message.JobId,
             message.FileId,
-            message.FileName,
-            message.ProcessingType);
+            message.ProcessingType,
+            message.CreatedAt);
 
         try
         {
@@ -199,7 +198,7 @@ public sealed class Worker : BackgroundService
             var outputPath = await _fileProcessor.ProcessAsync(
                 message.JobId,
                 message.FileId,
-                message.FileName,
+                message.FileId.ToString(),
                 message.ProcessingType,
                 stoppingToken);
 
@@ -216,20 +215,30 @@ public sealed class Worker : BackgroundService
             await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
 
             _logger.LogInformation(
-                "Acknowledged job {JobId} (FileId {FileId}) with ResultPath={ResultPath}",
+                "Da xu ly job {JobId} ({ProcessingType}). ResultPath={ResultPath}",
                 message.JobId,
-                message.FileId,
+                message.ProcessingType,
                 normalizedResultPath);
         }
-        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
+        catch (RpcException ex) when (ex.StatusCode is StatusCode.Unavailable or StatusCode.DeadlineExceeded)
         {
             _logger.LogWarning(
                 ex,
-                "API gRPC is unavailable while processing Job {JobId}. Requeueing message.",
+                "Temporary gRPC error ({StatusCode}) while reporting Job {JobId}. Requeueing message.",
+                ex.StatusCode,
                 message.JobId);
 
-            await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: true, cancellationToken: stoppingToken);
+        }
+        catch (RpcException ex) when (ex.StatusCode is StatusCode.NotFound or StatusCode.InvalidArgument)
+        {
+            _logger.LogWarning(
+                ex,
+                "Non-retryable gRPC error ({StatusCode}) for Job {JobId}. Discarding message.",
+                ex.StatusCode,
+                message.JobId);
+
+            await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
         }
         catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
         {
@@ -257,7 +266,7 @@ public sealed class Worker : BackgroundService
                     message.JobId);
             }
 
-            await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
+            await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
         }
     }
 
@@ -279,7 +288,7 @@ public sealed class Worker : BackgroundService
 
         await grpcClient.UpdateJobStatusAsync(
             request,
-            deadline: DateTime.UtcNow.AddSeconds(10),
+            deadline: DateTime.UtcNow.AddSeconds(5),
             cancellationToken: cancellationToken);
 
         _logger.LogInformation(

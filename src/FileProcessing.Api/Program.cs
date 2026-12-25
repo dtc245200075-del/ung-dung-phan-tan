@@ -1,5 +1,6 @@
 using FileProcessing.Api.Data;
 using FileProcessing.Api.Services;
+using FileProcessing.Contracts;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -104,14 +105,15 @@ app.MapPost("/jobs", async (
     CreateJobRequest request,
     AppDbContext db,
     RabbitMqJobPublisher jobPublisher,
+    IHubContext<JobHub> hubContext,
     ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
-    var file = await db.Files
+    var fileExists = await db.Files
         .AsNoTracking()
-        .FirstOrDefaultAsync(f => f.Id == request.FileId, cancellationToken);
+        .AnyAsync(f => f.Id == request.FileId, cancellationToken);
 
-    if (file is null)
+    if (!fileExists)
     {
         logger.LogWarning("Cannot create job because FileId {FileId} was not found", request.FileId);
         return Results.NotFound(new ApiError(
@@ -158,15 +160,20 @@ app.MapPost("/jobs", async (
     try
     {
         await jobPublisher.PublishAsync(
-            new JobQueueMessage(entity.Id, entity.FileId, file.FileName, entity.ProcessingType),
+            new ProcessFileJobMessage(entity.Id, entity.FileId, entity.ProcessingType, entity.CreatedAt),
             cancellationToken);
     }
     catch (Exception ex)
     {
-        entity.Status = "Failed";
-        entity.ErrorMessage = "Không thể gửi job vào hàng đợi RabbitMQ.";
-        entity.UpdatedAt = DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync(CancellationToken.None);
+        const string failureMessage = "Khong gui duoc vao hang doi.";
+        await JobStatusUpdater.UpdateJobStatusAsync(
+            db,
+            hubContext,
+            logger,
+            entity.Id,
+            "Failed",
+            resultPath: null,
+            errorMessage: failureMessage);
 
         logger.LogError(
             ex,
@@ -175,12 +182,12 @@ app.MapPost("/jobs", async (
             entity.FileId);
 
         return Results.Json(
-            new ApiError("QUEUE_UNAVAILABLE", "Không thể đẩy job vào hàng đợi xử lý RabbitMQ."),
+            new ApiError("QUEUE_UNAVAILABLE", failureMessage),
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     var dto = ToJobDto(entity);
-    return Results.Created($"/jobs/{dto.Id}", dto);
+    return Results.Accepted($"/jobs/{dto.Id}", dto);
 });
 
 // 3) GET /jobs/{jobId:guid} - Lấy thông tin chi tiết một job
@@ -302,6 +309,8 @@ public static class JobStatusUpdater
         var isValidTransition = (previousStatus, status) switch
         {
             ("Pending", "Processing") => true,
+            ("Pending", "Failed") => true,
+            ("Processing", "Processing") => true,
             ("Processing", "Completed") => true,
             ("Processing", "Failed") => true,
             _ => false
