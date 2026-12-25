@@ -20,4 +20,8 @@
     <Protobuf Include="Protos\jobstatus.proto" GrpcServices="Server" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\FileProcessing.Contracts\FileProcessing.Contracts.csproj" />
+  </ItemGroup>
+
 </Project>
