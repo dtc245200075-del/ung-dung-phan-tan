@@ -1,0 +1,82 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: fileprocessing-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: fileproc
+      RABBITMQ_DEFAULT_PASS: fileproc123
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - fileprocessing-net
+
+  api:
+    build:
+      context: .
+      dockerfile: src/FileProcessing.Api/Dockerfile
+    container_name: fileprocessing-api
+    ports:
+      - "5000:5000"
+      - "5001:5001"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__DefaultConnection: Data Source=/data/db/fileprocessing.db
+      Ports__Http1: "5000"
+      Ports__Http2: "5001"
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: fileproc
+      RabbitMq__Password: fileproc123
+      RabbitMq__QueueName: file.processing.jobs
+    volumes:
+      - sqlite_data:/data/db
+      - file_storage:/data/storage
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - fileprocessing-net
+
+  worker:
+    build:
+      context: .
+      dockerfile: src/FileProcessing.Worker/Dockerfile
+    container_name: fileprocessing-worker
+    environment:
+      DOTNET_ENVIRONMENT: Production
+      Storage__InputPath: /data/storage/inputs
+      Storage__OutputPath: /data/storage/results
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: fileproc
+      RabbitMq__Password: fileproc123
+      RabbitMq__QueueName: file.processing.jobs
+      ApiGrpcUrl: http://api:5001
+    volumes:
+      - sqlite_data:/data/db
+      - file_storage:/data/storage
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - fileprocessing-net
+
+volumes:
+  sqlite_data:
+  file_storage:
+
+networks:
+  fileprocessing-net:
+    driver: bridge
