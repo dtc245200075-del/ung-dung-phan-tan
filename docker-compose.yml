@@ -50,7 +50,6 @@ services:
     build:
       context: .
       dockerfile: src/FileProcessing.Worker/Dockerfile
-    container_name: fileprocessing-worker
     environment:
       DOTNET_ENVIRONMENT: Production
       Storage__InputPath: /data/storage/inputs
