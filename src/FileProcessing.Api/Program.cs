@@ -18,6 +18,9 @@ builder.WebHost.ConfigureKestrel(options =>
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("Connection string 'DefaultConnection' not found.");
 
+builder.Services.Configure<RabbitMqOptions>(
+    builder.Configuration.GetSection(RabbitMqOptions.SectionName));
+builder.Services.AddSingleton<RabbitMqJobPublisher>();
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(connectionString));
 builder.Services.AddScoped<JobGraphqlExecutor>();
@@ -96,11 +99,19 @@ app.MapPost("/files", async (CreateFileRequest request, AppDbContext db, ILogger
     return Results.Created($"/files/{dto.Id}", dto);
 });
 
-// 2) POST /jobs - Tạo job xử lý cho một tệp
-app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db, ILogger<Program> logger) =>
+// 2) POST /jobs - Tạo job xử lý cho một tệp và đẩy message vào RabbitMQ
+app.MapPost("/jobs", async (
+    CreateJobRequest request,
+    AppDbContext db,
+    RabbitMqJobPublisher jobPublisher,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
 {
-    var fileExists = await db.Files.AnyAsync(f => f.Id == request.FileId);
-    if (!fileExists)
+    var file = await db.Files
+        .AsNoTracking()
+        .FirstOrDefaultAsync(f => f.Id == request.FileId, cancellationToken);
+
+    if (file is null)
     {
         logger.LogWarning("Cannot create job because FileId {FileId} was not found", request.FileId);
         return Results.NotFound(new ApiError(
@@ -135,7 +146,7 @@ app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db, ILogger<P
     };
 
     db.Jobs.Add(entity);
-    await db.SaveChangesAsync();
+    await db.SaveChangesAsync(cancellationToken);
 
     logger.LogInformation(
         "Created job {JobId} for FileId {FileId} (ProcessingType={ProcessingType}, Status={Status})",
@@ -143,6 +154,30 @@ app.MapPost("/jobs", async (CreateJobRequest request, AppDbContext db, ILogger<P
         entity.FileId,
         entity.ProcessingType,
         entity.Status);
+
+    try
+    {
+        await jobPublisher.PublishAsync(
+            new JobQueueMessage(entity.Id, entity.FileId, file.FileName, entity.ProcessingType),
+            cancellationToken);
+    }
+    catch (Exception ex)
+    {
+        entity.Status = "Failed";
+        entity.ErrorMessage = "Không thể gửi job vào hàng đợi RabbitMQ.";
+        entity.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(CancellationToken.None);
+
+        logger.LogError(
+            ex,
+            "Marked Job {JobId} (FileId {FileId}) as Failed because publishing to RabbitMQ failed",
+            entity.Id,
+            entity.FileId);
+
+        return Results.Json(
+            new ApiError("QUEUE_UNAVAILABLE", "Không thể đẩy job vào hàng đợi xử lý RabbitMQ."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 
     var dto = ToJobDto(entity);
     return Results.Created($"/jobs/{dto.Id}", dto);
@@ -349,3 +384,4 @@ public record FileResultDto(Guid FileId, Guid JobId, string ResultPath);
 public record ApiError(string Code, string Message);
 public record JobStatusMessage(Guid JobId, string Status, DateTimeOffset UpdatedAt);
 public record GraphqlRequest(string Query);
+
