@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/FileProcessing.Api/FileProcessing.Api.csproj" />
+    <Project Path="src/FileProcessing.Audit/FileProcessing.Audit.csproj" />
     <Project Path="src/FileProcessing.Client/FileProcessing.Client.csproj" />
     <Project Path="src/FileProcessing.Contracts/FileProcessing.Contracts.csproj" />
     <Project Path="src/FileProcessing.Worker/FileProcessing.Worker.csproj" />

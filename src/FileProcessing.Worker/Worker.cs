@@ -1,12 +1,11 @@
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using FileProcessing.Contracts;
-using FileProcessing.Rpc;
-using Grpc.Core;
-using Grpc.Net.Client;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace FileProcessing.Worker;
 
@@ -23,21 +22,15 @@ public sealed class RabbitMqOptions
 
 public sealed class Worker : BackgroundService
 {
-    private readonly FileProcessorService _fileProcessor;
-    private readonly StorageOptions _storageOptions;
     private readonly RabbitMqOptions _rabbitOptions;
     private readonly IConfiguration _configuration;
     private readonly ILogger<Worker> _logger;
 
     public Worker(
-        FileProcessorService fileProcessor,
-        IOptions<StorageOptions> storageOptions,
         IOptions<RabbitMqOptions> rabbitOptions,
         IConfiguration configuration,
         ILogger<Worker> logger)
     {
-        _fileProcessor = fileProcessor;
-        _storageOptions = storageOptions.Value;
         _rabbitOptions = rabbitOptions.Value;
         _configuration = configuration;
         _logger = logger;
@@ -45,29 +38,20 @@ public sealed class Worker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var apiGrpcUrl = _configuration["ApiGrpcUrl"]
-            ?? _configuration["Api:GrpcAddress"]
-            ?? "http://localhost:5001";
+        var hostName = _configuration["RabbitMq:HostName"] ?? _rabbitOptions.HostName;
 
         _logger.LogInformation(
-            "FileProcessing.Worker starting. InputPath={InputPath}, OutputPath={OutputPath}, RabbitMq={HostName}:{Port}, Queue={QueueName}, ApiGrpcUrl={ApiGrpcUrl}",
-            _storageOptions.InputPath,
-            _storageOptions.OutputPath,
-            _rabbitOptions.HostName,
+            "FileProcessing.Worker starting. RabbitMq={HostName}:{Port}, JobsQueue={JobsQueue}, EventsExchange={EventsExchange}",
+            hostName,
             _rabbitOptions.Port,
             MessagingNames.JobsQueue,
-            apiGrpcUrl);
-
-        _fileProcessor.EnsureStorageDirectories();
-
-        using var grpcChannel = GrpcChannel.ForAddress(apiGrpcUrl);
-        var grpcClient = new JobStatusService.JobStatusServiceClient(grpcChannel);
+            MessagingNames.JobEventsExchange);
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await ConsumeQueueAsync(grpcClient, stoppingToken);
+                await ConsumeQueueAsync(hostName, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -77,8 +61,8 @@ public sealed class Worker : BackgroundService
             {
                 _logger.LogWarning(
                     ex,
-                    "RabbitMQ connection error at {HostName}:{Port}. Retrying in 5 seconds...",
-                    _rabbitOptions.HostName,
+                    "Chua ket noi duoc RabbitMQ tai {HostName}:{Port}. Thu lai sau 5 giay...",
+                    hostName,
                     _rabbitOptions.Port);
 
                 try
@@ -91,17 +75,13 @@ public sealed class Worker : BackgroundService
                 }
             }
         }
-
-        _logger.LogInformation("FileProcessing.Worker stopped.");
     }
 
-    private async Task ConsumeQueueAsync(
-        JobStatusService.JobStatusServiceClient grpcClient,
-        CancellationToken stoppingToken)
+    private async Task ConsumeQueueAsync(string hostName, CancellationToken stoppingToken)
     {
         var factory = new ConnectionFactory
         {
-            HostName = _rabbitOptions.HostName,
+            HostName = hostName,
             Port = _rabbitOptions.Port,
             UserName = _rabbitOptions.UserName,
             Password = _rabbitOptions.Password,
@@ -111,6 +91,14 @@ public sealed class Worker : BackgroundService
 
         await using var connection = await factory.CreateConnectionAsync(stoppingToken);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
+
+        await channel.ExchangeDeclareAsync(
+            exchange: MessagingNames.JobEventsExchange,
+            type: ExchangeType.Topic,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: stoppingToken);
 
         await channel.QueueDeclareAsync(
             queue: MessagingNames.JobsQueue,
@@ -126,17 +114,9 @@ public sealed class Worker : BackgroundService
             global: false,
             cancellationToken: stoppingToken);
 
-        var disconnectedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        connection.ConnectionShutdownAsync += (_, args) =>
-        {
-            _logger.LogWarning("RabbitMQ connection shut down: {ReplyText}", args.ReplyText);
-            disconnectedTcs.TrySetResult();
-            return Task.CompletedTask;
-        };
-
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.ReceivedAsync += async (_, eventArgs) =>
-            await HandleMessageAsync(channel, grpcClient, eventArgs, stoppingToken);
+            await HandleMessageAsync(channel, eventArgs, stoppingToken);
 
         await channel.BasicConsumeAsync(
             queue: MessagingNames.JobsQueue,
@@ -145,16 +125,16 @@ public sealed class Worker : BackgroundService
             cancellationToken: stoppingToken);
 
         _logger.LogInformation(
-            "Connected to RabbitMQ queue {QueueName}. Waiting for job messages...",
+            "Worker da ket noi RabbitMQ ({HostName}:{Port}), lang nghe queue {JobsQueue}.",
+            hostName,
+            _rabbitOptions.Port,
             MessagingNames.JobsQueue);
 
-        using var stopRegistration = stoppingToken.Register(() => disconnectedTcs.TrySetCanceled(stoppingToken));
-        await disconnectedTcs.Task;
+        await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
     }
 
     private async Task HandleMessageAsync(
         IChannel channel,
-        JobStatusService.JobStatusServiceClient grpcClient,
         BasicDeliverEventArgs eventArgs,
         CancellationToken stoppingToken)
     {
@@ -166,134 +146,145 @@ public sealed class Worker : BackgroundService
         }
         catch (JsonException ex)
         {
-            _logger.LogError(ex, "Invalid JSON job message received. Payload={Payload}", payload);
+            _logger.LogError(ex, "Thong diep job khong hop le (JSON loi). Payload={Payload}", payload);
             await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
             return;
         }
 
         if (message is null || message.JobId == Guid.Empty)
         {
-            _logger.LogError("Empty or malformed job message received. Payload={Payload}", payload);
+            _logger.LogError("Thong diep job rong hoac thieu JobId. Payload={Payload}", payload);
             await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
             return;
         }
 
-        _logger.LogInformation(
-            "Received job {JobId} (FileId {FileId}, ProcessingType={ProcessingType}, CreatedAt={CreatedAt}) from RabbitMQ",
-            message.JobId,
-            message.FileId,
-            message.ProcessingType,
-            message.CreatedAt);
-
         try
         {
-            await ReportStatusAsync(
-                grpcClient,
+            var processingEvent = new JobStatusChangedEvent(
+                Guid.NewGuid(),
+                EventRoutingKeys.JobProcessing,
                 message.JobId,
                 "Processing",
-                resultPath: null,
-                errorMessage: null,
-                stoppingToken);
+                null,
+                null,
+                "1.0",
+                DateTimeOffset.UtcNow);
 
-            var outputPath = await _fileProcessor.ProcessAsync(
-                message.JobId,
-                message.FileId,
-                message.FileId.ToString(),
-                message.ProcessingType,
-                stoppingToken);
+            await PublishJobEventAsync(channel, processingEvent, stoppingToken);
 
-            var normalizedResultPath = outputPath.Replace('\\', '/');
+            // Mô phỏng xử lý tệp; sẽ thay bằng thao tác xử lý tệp thật.
+            await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
 
-            await ReportStatusAsync(
-                grpcClient,
+            var resultPath = $"simulated/{message.JobId}";
+            var completedEvent = new JobStatusChangedEvent(
+                Guid.NewGuid(),
+                EventRoutingKeys.JobCompleted,
                 message.JobId,
                 "Completed",
-                resultPath: normalizedResultPath,
-                errorMessage: null,
-                stoppingToken);
+                resultPath,
+                null,
+                "1.0",
+                DateTimeOffset.UtcNow);
+
+            await PublishJobEventAsync(channel, completedEvent, stoppingToken);
 
             await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
 
-            _logger.LogInformation(
-                "Da xu ly job {JobId} ({ProcessingType}). ResultPath={ResultPath}",
-                message.JobId,
-                message.ProcessingType,
-                normalizedResultPath);
+            Console.WriteLine($"Da xu ly job {message.JobId} ({message.ProcessingType})");
         }
-        catch (RpcException ex) when (ex.StatusCode is StatusCode.Unavailable or StatusCode.DeadlineExceeded)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Worker bị dừng đột ngột giữa chừng: không ack và không phát job.failed để RabbitMQ giao lại job.
+        }
+        catch (Exception ex) when (IsBrokerException(ex))
         {
             _logger.LogWarning(
                 ex,
-                "Temporary gRPC error ({StatusCode}) while reporting Job {JobId}. Requeueing message.",
-                ex.StatusCode,
+                "Loi broker khi phat su kien cho Job {JobId}. Tra lai hang doi (requeue: true).",
                 message.JobId);
-
-            await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: true, cancellationToken: stoppingToken);
-        }
-        catch (RpcException ex) when (ex.StatusCode is StatusCode.NotFound or StatusCode.InvalidArgument)
-        {
-            _logger.LogWarning(
-                ex,
-                "Non-retryable gRPC error ({StatusCode}) for Job {JobId}. Discarding message.",
-                ex.StatusCode,
-                message.JobId);
-
-            await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            _logger.LogError(
-                ex,
-                "Processing failed for Job {JobId} (FileId {FileId}). Reporting Failed status.",
-                message.JobId,
-                message.FileId);
 
             try
             {
-                await ReportStatusAsync(
-                    grpcClient,
+                await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: true, cancellationToken: CancellationToken.None);
+            }
+            catch
+            {
+                // Kênh đã đóng: RabbitMQ sẽ tự giao lại thông điệp chưa ack.
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Loi xu ly Job {JobId} ({ProcessingType}). Phat su kien job.failed.",
+                message.JobId,
+                message.ProcessingType);
+
+            try
+            {
+                var failedEvent = new JobStatusChangedEvent(
+                    Guid.NewGuid(),
+                    EventRoutingKeys.JobFailed,
                     message.JobId,
                     "Failed",
-                    resultPath: null,
-                    errorMessage: ex.Message,
-                    CancellationToken.None);
-            }
-            catch (Exception reportEx)
-            {
-                _logger.LogError(
-                    reportEx,
-                    "Failed to report Failed status for Job {JobId} via gRPC",
-                    message.JobId);
-            }
+                    null,
+                    ex.Message,
+                    "1.0",
+                    DateTimeOffset.UtcNow);
 
-            await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
+                await PublishJobEventAsync(channel, failedEvent, CancellationToken.None);
+                await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: CancellationToken.None);
+            }
+            catch (Exception publishEx)
+            {
+                _logger.LogWarning(
+                    publishEx,
+                    "Khong phat duoc su kien job.failed cho Job {JobId}. Tra lai hang doi.",
+                    message.JobId);
+
+                try
+                {
+                    await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: true, cancellationToken: CancellationToken.None);
+                }
+                catch
+                {
+                    // Kênh đã đóng.
+                }
+            }
         }
     }
 
-    private async Task ReportStatusAsync(
-        JobStatusService.JobStatusServiceClient grpcClient,
-        Guid jobId,
-        string status,
-        string? resultPath,
-        string? errorMessage,
+    private async Task PublishJobEventAsync(
+        IChannel channel,
+        JobStatusChangedEvent jobEvent,
         CancellationToken cancellationToken)
     {
-        var request = new UpdateJobStatusRequest
+        var body = JsonSerializer.SerializeToUtf8Bytes(jobEvent);
+        var properties = new BasicProperties
         {
-            JobId = jobId.ToString(),
-            Status = status,
-            ResultPath = resultPath ?? string.Empty,
-            ErrorMessage = errorMessage ?? string.Empty
+            ContentType = "application/json",
+            MessageId = jobEvent.EventId.ToString(),
+            Type = jobEvent.EventType,
+            Persistent = true
         };
 
-        await grpcClient.UpdateJobStatusAsync(
-            request,
-            deadline: DateTime.UtcNow.AddSeconds(5),
+        await channel.BasicPublishAsync(
+            exchange: MessagingNames.JobEventsExchange,
+            routingKey: jobEvent.EventType,
+            mandatory: false,
+            basicProperties: properties,
+            body: body,
             cancellationToken: cancellationToken);
 
         _logger.LogInformation(
-            "Reported status {Status} for Job {JobId} to API via gRPC",
-            status,
-            jobId);
+            "Published event {EventType} (EventId={EventId}) for Job {JobId}",
+            jobEvent.EventType,
+            jobEvent.EventId,
+            jobEvent.JobId);
     }
+
+    private static bool IsBrokerException(Exception ex) =>
+        ex is RabbitMQClientException
+        or IOException
+        or SocketException;
 }
